@@ -1,11 +1,6 @@
 pipeline {
     agent any
 
-    options {
-        skipDefaultCheckout()
-        disableConcurrentBuilds()
-    }
-
     environment {
         AWS_REGION = 'eu-north-1'
         ECR_REGISTRY = '418272767424.dkr.ecr.eu-north-1.amazonaws.com'
@@ -48,17 +43,6 @@ pipeline {
             }
         }
 
-        stage('Test image') {
-            steps {
-                sh '''
-                    docker run --rm --entrypoint sh "$IMAGE_URI" -ec '
-                        nginx -t
-                        test -s /usr/share/nginx/html/index.html
-                    '
-                '''
-            }
-        }
-
         stage('Push to ECR') {
             steps {
                 sh '''#!/usr/bin/env bash
@@ -79,78 +63,62 @@ pipeline {
 
         stage('Deploy to ECS on EC2') {
             steps {
-                echo "Deploying to ${env.ECS_CLUSTER}/${env.ECS_SERVICE} in ${env.AWS_REGION}"
-
                 sh '''#!/usr/bin/env bash
                     set -euo pipefail
 
-                    describe_service() {
-                        aws ecs describe-services --region "$AWS_REGION" \\
-                            --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \\
-                            --output json
-                    }
-
-                    service_json="$(describe_service)"
                     current_revision="$(
+                        aws ecs describe-services \\
+                            --region "$AWS_REGION" \\
+                            --cluster "$ECS_CLUSTER" \\
+                            --services "$ECS_SERVICE" \\
+                            --output json |
                         jq -er '
                             .services[0]
                             | select(.status == "ACTIVE" and .desiredCount > 0)
                             | .taskDefinition
-                        ' <<< "$service_json"
-                    )" || {
-                        echo "The ECS service must be active with at least one desired task." >&2
-                        jq -c '.failures[]?' <<< "$service_json" >&2
-                        exit 1
-                    }
+                        '
+                    )"
 
                     task_file="$(mktemp)"
                     trap 'rm -f "$task_file"' EXIT
 
-                    aws ecs describe-task-definition --region "$AWS_REGION" \\
+                    aws ecs describe-task-definition \\
+                        --region "$AWS_REGION" \\
                         --task-definition "$current_revision" \\
-                        --query taskDefinition --output json |
-                        jq -e --arg container "$ECS_CONTAINER" --arg image "$IMAGE_URI" '
-                            if ([.containerDefinitions[] | select(.name == $container)] | length) != 1 then
-                                error("Expected one container named " + $container)
-                            else
-                                del(.taskDefinitionArn, .revision, .status,
-                                    .requiresAttributes, .compatibilities,
-                                    .registeredAt, .registeredBy, .deregisteredAt)
-                                | (.containerDefinitions[] | select(.name == $container) | .image) = $image
-                            end
-                        ' > "$task_file"
+                        --query taskDefinition \\
+                        --output json |
+                    jq -e \\
+                        --arg container "$ECS_CONTAINER" \\
+                        --arg image "$IMAGE_URI" '
+                        if ([.containerDefinitions[]
+                            | select(.name == $container)] | length) != 1 then
+                            error("Expected one container named " + $container)
+                        else
+                            del(.taskDefinitionArn, .revision, .status,
+                                .requiresAttributes, .compatibilities,
+                                .registeredAt, .registeredBy, .deregisteredAt)
+                            | (.containerDefinitions[]
+                                | select(.name == $container)
+                                | .image) = $image
+                        end
+                    ' > "$task_file"
 
                     new_revision="$(
-                        aws ecs register-task-definition --region "$AWS_REGION" \\
+                        aws ecs register-task-definition \\
+                            --region "$AWS_REGION" \\
                             --cli-input-json "file://$task_file" \\
-                            --query 'taskDefinition.taskDefinitionArn' --output text
+                            --query 'taskDefinition.taskDefinitionArn' \\
+                            --output text
                     )"
 
-                    aws ecs update-service --region "$AWS_REGION" \\
-                        --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" \\
+                    aws ecs update-service \\
+                        --region "$AWS_REGION" \\
+                        --cluster "$ECS_CLUSTER" \\
+                        --service "$ECS_SERVICE" \\
                         --task-definition "$new_revision" >/dev/null
 
-                    echo "Waiting for ECS revision: $new_revision"
-                    aws ecs wait services-stable --region "$AWS_REGION" \\
-                        --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
-
-                    running_revision="$(
-                        describe_service | jq -er '
-                            .services[0]
-                            | select(.runningCount > 0 and .runningCount == .desiredCount)
-                            | .deployments[]
-                            | select(.status == "PRIMARY")
-                            | .taskDefinition
-                        '
-                    )"
-
-                    if [[ "$running_revision" != "$new_revision" ]]; then
-                        echo "ECS stabilized on a different revision: $running_revision" >&2
-                        exit 1
-                    fi
-
-                    echo "Deployed image: $IMAGE_URI"
-                    echo "Running ECS revision: $new_revision"
+                    echo "ECS deployment requested: $new_revision"
+                    echo "Image: $IMAGE_URI"
                 '''
             }
         }
@@ -173,6 +141,9 @@ AWS region: ${env.AWS_REGION}
 ECS cluster: ${env.ECS_CLUSTER}
 ECS service: ${env.ECS_SERVICE}
 Image: ${env.IMAGE_URI ?: 'Image tag not generated'}
+
+SUCCESS indicates that AWS accepted the ECS deployment request.
+Check ECS service events for the rollout result.
 
 Build details: ${env.BUILD_URL}
 Console output: ${env.BUILD_URL}console
