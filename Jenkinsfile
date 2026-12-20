@@ -13,6 +13,7 @@ pipeline {
         ECS_CLUSTER = 'test-job'
         ECS_SERVICE = 'jenkins-poc-web-ec2-service-z2duzcai'
         ECS_CONTAINER = 'web'
+        NOTIFY_EMAIL = 'marunkumar@griddynamics.com'
     }
 
     stages {
@@ -152,6 +153,31 @@ pipeline {
                     echo "Running ECS revision: $new_revision"
                 '''
             }
+        }
+    }
+
+    post {
+        always {
+            emailext(
+                from: env.NOTIFY_EMAIL,
+                to: env.NOTIFY_EMAIL,
+                subject: "${currentBuild.currentResult}: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                mimeType: 'text/plain',
+                body: """Jenkins build completed.
+
+Result: ${currentBuild.currentResult}
+Job: ${env.JOB_NAME}
+Build number: ${env.BUILD_NUMBER}
+
+AWS region: ${env.AWS_REGION}
+ECS cluster: ${env.ECS_CLUSTER}
+ECS service: ${env.ECS_SERVICE}
+Image: ${env.IMAGE_URI ?: 'Image tag not generated'}
+
+Build details: ${env.BUILD_URL}
+Console output: ${env.BUILD_URL}console
+"""
+            )
         }
     }
 }
